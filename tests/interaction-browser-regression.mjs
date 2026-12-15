@@ -46,6 +46,8 @@ files.set("/data/assets/theme.mm", Buffer.from('<map version="1.0.1"><node TEXT=
 files.set("/data/assets/tab-siblings.mm", Buffer.from('<map version="1.0.1" CLOUD_VIEW_STYLE="hierarchy" CLOUD_DIRECTION="1"><node TEXT="中心主题" ID="root"><node TEXT="上方" ID="upper" POSITION="right"><node TEXT="已有子节点" ID="upper-child"/></node><node TEXT="下方" ID="lower" POSITION="right"/></node></map>'));
 files.set("/data/assets/imported.mm", Buffer.from('<?xml version="1.0" encoding="UTF-8"?><map CLOUD_VIEW_STYLE="hierarchy" CLOUD_DIRECTION="1"><node ID="root" TEXT="afafaf" COLOR="#ffffff" BACKGROUND_COLOR="#3f73f1"><font BOLD="true"/><node TEXT="q" ID="branch" STYLE="bubble" POSITION="right"><node TEXT="45646546" ID="nested" STYLE="fork"><node TEXT="输入文字" ID="leaf-a" STYLE="fork"/><node TEXT="556465465" ID="leaf-b" STYLE="fork"/><node TEXT="56asf4a54fa6" ID="leaf-c" STYLE="fork"/></node></node><node TEXT="13216541" ID="middle" STYLE="bubble" POSITION="right"/><node TEXT="456465161" ID="lower-a" STYLE="bubble" POSITION="right"/><node TEXT="456465465" ID="lower-b" STYLE="bubble" POSITION="right"/></node></map>'));
 files.set("/data/assets/mixed.mm", Buffer.from('<map CLOUD_VIEW_STYLE="hierarchy" CLOUD_DIRECTION="2"><node ID="root" TEXT="两侧"><node ID="l1" TEXT="左一" POSITION="left"/><node ID="l2" TEXT="左二" POSITION="left"/><node ID="r1" TEXT="右一" POSITION="right"/><node ID="r2" TEXT="右二" POSITION="right"/></node></map>'));
+files.set("/data/assets/single-branch.mm", Buffer.from('<map version="1.0.1" CLOUD_VIEW_STYLE="hierarchy" CLOUD_DIRECTION="1"><node TEXT="jenkins搭建" ID="root"><node TEXT="打包" ID="pack" POSITION="right"><node TEXT="分支选择" ID="b1"/><node TEXT="内外服选择" ID="b2"><node TEXT="内服" ID="in"/></node><node TEXT="打包平台选择" ID="b3"><node TEXT="pc" ID="pc"/><node TEXT="安卓" ID="android"/><node TEXT="ios" ID="ios"/></node></node></node></map>'));
+files.set("/data/assets/near-level.mm", Buffer.from('<map version="1.0.1" CLOUD_VIEW_STYLE="hierarchy" CLOUD_DIRECTION="1"><node TEXT="jenkins搭建" ID="root"><node TEXT="打包" ID="pack" POSITION="right"><node TEXT="分支选择" ID="b1"/><node TEXT="内外服选择" ID="b2"><node TEXT="内服" ID="in"><node TEXT="有gm、有调试" ID="gm"/></node></node><node TEXT="打包平台选择" ID="b3"><node TEXT="pc" ID="pc"/><node TEXT="安卓" ID="android"/><node TEXT="ios" ID="ios"/></node><node TEXT="打包方式" ID="b4"><node TEXT="patch" ID="patch"/><node TEXT="nopatch" ID="nopatch"/></node></node></node></map>'));
 files.set("/data/assets/five.mm", Buffer.from('<map CLOUD_VIEW_STYLE="hierarchy" CLOUD_DIRECTION="1"><node ID="root" TEXT="五条支路"><node ID="b1" TEXT="计划" POSITION="right"><node ID="c1" TEXT="下一步"/></node><node ID="b2" TEXT="设计" POSITION="right"><node ID="c2" TEXT="规范"/></node><node ID="b3" TEXT="开发" POSITION="right"><node ID="c3" TEXT="实现"/></node><node ID="b4" TEXT="测试" POSITION="right"><node ID="c4" TEXT="验收"/></node><node ID="b5" TEXT="发布" POSITION="right"><node ID="c5" TEXT="上线"/></node></node></map>'));
 const denseNode = (id, depth) => {
   const text = `布局节点 ${id}：` + "长文本在展开和缩放后需要保持独立占位。".repeat(1 + id.length % 4);
@@ -654,6 +656,46 @@ try {
   assert.match(nestedLine.paths[0], /^M [\d.-]+ [\d.-]+ H [\d.-]+$/);
   assert.ok(Math.abs(nestedLine.parentY - nestedLine.childY) < 0.25);
   checks.push("single nested branch stays perfectly horizontal under map zoom");
+  await navigate("mm-editor", "/assets/single-branch.mm", "document.body.classList.contains('layout-ready') && document.querySelectorAll('me-main > me-wrapper').length === 1 && document.querySelectorAll('me-tpc').length === 9");
+  const singleBranch = await evaluate(`(()=>{
+    const root = document.querySelector('me-root > me-tpc').getBoundingClientRect();
+    const child = document.querySelector('me-main > me-wrapper > me-parent > me-tpc').getBoundingClientRect();
+    const path = document.querySelector('svg.lines > path');
+    return { rootY: root.top + root.height / 2, childY: child.top + child.height / 2, d: path.getAttribute('d') };
+  })()`);
+  assert.match(singleBranch.d, /^M [\d.-]+ [\d.-]+ H [\d.-]+$/, "single first-level branch has an unwanted elbow");
+  assert.ok(Math.abs(singleBranch.rootY - singleBranch.childY) < 0.5, `root is not aligned with its only branch: ${JSON.stringify(singleBranch)}`);
+  checks.push("root topic centers on its only first-level branch instead of the full descendant column");
+  await navigate("mm-editor", "/assets/near-level.mm", "document.body.classList.contains('layout-ready') && document.querySelectorAll('me-tpc').length === 13");
+  const nearLevel = await evaluate(`(()=>{
+    const wrapper = [...document.querySelectorAll('me-main > me-wrapper')].find((item) => item.querySelector(':scope > me-parent > me-tpc')?.textContent.trim() === '打包');
+    const parentRect = wrapper.querySelector(':scope > me-parent > me-tpc').getBoundingClientRect();
+    const target = [...wrapper.querySelectorAll(':scope > me-children > me-wrapper > me-parent > me-tpc')].find((topic) => topic.textContent.trim() === '打包平台选择');
+    const targetRect = target.getBoundingClientRect();
+    const svg = wrapper.querySelector(':scope > svg.subLines');
+    const paths = [...svg.querySelectorAll(':scope > path')];
+    const connector = paths.map((path) => {
+      const start = path.getPointAtLength(0);
+      const end = path.getPointAtLength(path.getTotalLength());
+      const startScreen = new DOMPoint(start.x, start.y).matrixTransform(path.getScreenCTM());
+      const endScreen = new DOMPoint(end.x, end.y).matrixTransform(path.getScreenCTM());
+      return { d: path.getAttribute('d'), startX: startScreen.x, endX: endScreen.x, endY: endScreen.y };
+    }).find((item) => Math.abs(item.endX - targetRect.left) < 0.75 && Math.abs(item.endY - (targetRect.top + targetRect.height / 2)) < 0.75);
+    return {
+      connector: connector || null,
+      parentRight: parentRect.right,
+      parentY: parentRect.top + parentRect.height / 2,
+      targetY: targetRect.top + targetRect.height / 2,
+      trunk: paths.map((path) => path.getAttribute('d')).some((d) => /^M [\\d.-]+ [\\d.-]+ V [\\d.-]+$/.test(d)),
+      count: paths.length
+    };
+  })()`);
+  assert.ok(nearLevel.connector, "near-level branch connector not found");
+  assert.match(nearLevel.connector.d, /^M [\d.-]+ [\d.-]+ Q [\d.-]+ [\d.-]+ [\d.-]+ [\d.-]+ H [\d.-]+$/, "near-level branch should leave the shared trunk with a single rounded corner");
+  assert.ok(nearLevel.connector.startX - nearLevel.parentRight > 5, "near-level branch starts at the parent edge instead of the shared trunk");
+  assert.ok(nearLevel.trunk, "multi-child parent trunk is missing");
+  assert.ok(Math.abs(nearLevel.parentY - nearLevel.targetY) > 0.5 && Math.abs(nearLevel.parentY - nearLevel.targetY) < 28, "fixture no longer covers a nearly level child");
+  checks.push("near-level child branch leaves the shared trunk with a single rounded corner");
   if (process.env.MM_SCREENSHOT_PATH) {
     const screenshot = await command("Page.captureScreenshot", { format: "png" });
     await writeFile(process.env.MM_SCREENSHOT_PATH, Buffer.from(screenshot.data, "base64"));

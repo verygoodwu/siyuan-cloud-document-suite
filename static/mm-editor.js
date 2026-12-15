@@ -598,6 +598,96 @@ function branchPathFromRects(svg, startRect, endRect, left, elbowDistance) {
   return roundedOrthogonalBranch(startX, startY, endX, endY, elbowDistance);
 }
 
+function subBranchPath(svg, startRect, endRect, left) {
+  const { startX, startY, endX, endY } = pathCoordinates(svg, startRect, endRect, left);
+  const verticalDistance = Math.abs(endY - startY);
+  if (verticalDistance > 0.5 && verticalDistance < 28) {
+    const middleX = (startX + endX) / 2;
+    return `M ${startX} ${startY} C ${middleX} ${startY} ${middleX} ${endY} ${endX} ${endY}`;
+  }
+  return branchPathFromRects(svg, startRect, endRect, left, 20);
+}
+
+// Route every child of one parent through a shared stub and vertical trunk.
+// Each branch then leaves the trunk with a single rounded corner, so a child
+// sitting near the parent's own level can never fold its elbow back onto the
+// stub or cross the trunk beside the parent label.
+function sharedSubBranchPaths(points) {
+  const first = points[0];
+  const sign = first.endX >= first.startX ? 1 : -1;
+  const nearestGap = Math.min(...points.map(({ startX, endX }) => Math.abs(endX - startX)));
+  const trunkX = first.startX + sign * Math.min(20, nearestGap / 2);
+  const branches = points.map((point) => {
+    const { endX, endY } = point;
+    const siblings = points.filter((other) => other !== point);
+    const siblingGap = siblings.length
+      ? Math.min(...siblings.map((other) => Math.abs(other.endY - endY)))
+      : Number.POSITIVE_INFINITY;
+    const radius = Math.min(10, Math.abs(endX - trunkX) / 2, siblingGap / 2, Math.abs(endY - first.startY) / 2);
+    if (radius < 0.5) return { startY: first.startY, d: `M ${trunkX} ${endY} H ${endX}` };
+    const startY = endY + (endY < first.startY ? radius : -radius);
+    return {
+      startY,
+      d: `M ${trunkX} ${startY} Q ${trunkX} ${endY} ${trunkX + sign * radius} ${endY} H ${endX}`
+    };
+  });
+  return {
+    connectors: branches.map((branch) => branch.d),
+    trunk: `M ${trunkX} ${Math.min(first.startY, ...branches.map((branch) => branch.startY))}` +
+      ` V ${Math.max(first.startY, ...branches.map((branch) => branch.startY))}`,
+    stub: `M ${first.startX} ${first.startY} H ${trunkX}`
+  };
+}
+
+// Draw all sub-connections that live in one subLines layer. A parent with a
+// single child keeps a direct connector; parents with siblings share a trunk.
+// `override` swaps one child rectangle (the live editor box) without touching
+// the stored layout.
+function drawSubBranchPaths(svg, connections, left, override) {
+  if (connections.length === 1) {
+    const { parentTopic, childTopic } = connections[0];
+    const childRect = override?.index === 0 ? override.rect : childTopic.getBoundingClientRect();
+    const paths = ensureBranchPaths(svg, 1);
+    paths[0].setAttribute("d", subBranchPath(svg, parentTopic.getBoundingClientRect(), childRect, left));
+    for (const path of paths.slice(1)) path.setAttribute("d", "");
+    return;
+  }
+
+  const groups = [];
+  const groupByParent = new Map();
+  connections.forEach(({ parentTopic, childTopic }, index) => {
+    let group = groupByParent.get(parentTopic);
+    if (!group) {
+      group = { rects: [], points: [], slots: [] };
+      groupByParent.set(parentTopic, group);
+      groups.push(group);
+    }
+    const parentRect = parentTopic.getBoundingClientRect();
+    const childRect = override?.index === index ? override.rect : childTopic.getBoundingClientRect();
+    group.slots.push(index);
+    group.rects.push([parentRect, childRect]);
+    group.points.push(pathCoordinates(svg, parentRect, childRect, left));
+  });
+
+  const connectors = new Array(connections.length);
+  const extraPaths = [];
+  for (const group of groups) {
+    if (group.points.length === 1) {
+      const [[parentRect, childRect]] = group.rects;
+      connectors[group.slots[0]] = subBranchPath(svg, parentRect, childRect, left);
+      continue;
+    }
+    const shared = sharedSubBranchPaths(group.points);
+    group.slots.forEach((slot, index) => { connectors[slot] = shared.connectors[index]; });
+    extraPaths.push(shared.trunk, shared.stub);
+  }
+
+  const paths = ensureBranchPaths(svg, connections.length + extraPaths.length);
+  connectors.forEach((d, index) => paths[index].setAttribute("d", d || ""));
+  extraPaths.forEach((d, index) => paths[connections.length + index].setAttribute("d", d));
+  for (const path of paths.slice(connections.length + extraPaths.length)) path.setAttribute("d", "");
+}
+
 function sharedMainBranchPaths(points) {
   const first = points[0];
   const sign = first.endX >= first.startX ? 1 : -1;
@@ -654,12 +744,30 @@ function ensureBranchPaths(svg, requiredCount) {
   return paths;
 }
 
+// Height scale applied by the map canvas zoom, so rectangle deltas measured in
+// viewport pixels can be converted back to CSS pixels.
+function verticalScaleOf(element) {
+  return element.offsetHeight > 0 ? element.getBoundingClientRect().height / element.offsetHeight : 1;
+}
+
+// Offset that centers a label on the outer range of its direct children's
+// topics, matching how every parent label is positioned in this view.
+function verticalCenterCorrection(labelTopic, childTopics, host) {
+  const rects = childTopics.map((topic) => topic.getBoundingClientRect());
+  const center = (Math.min(...rects.map((rect) => rect.top)) + Math.max(...rects.map((rect) => rect.bottom))) / 2;
+  const labelRect = labelTopic.getBoundingClientRect();
+  const scaleY = verticalScaleOf(host) || 1;
+  return (center - labelRect.top - labelRect.height / 2) / scaleY;
+}
+
 function alignVisibleHierarchy() {
   const wrappers = Array.from(document.querySelectorAll("me-wrapper"));
+  const rootTopic = document.querySelector("me-root > me-tpc");
   // A translated child group still occupies its old flow box. In a large,
   // asymmetric tree that lets a descendant spill into its sibling's branch.
   // Keep every child group in flow; align only the parent label, bottom-up.
   for (const children of document.querySelectorAll("me-children")) children.style.removeProperty("transform");
+  rootTopic?.style.removeProperty("transform");
   for (const wrapper of wrappers) {
     wrapper.style.removeProperty("padding-top");
     wrapper.style.removeProperty("padding-bottom");
@@ -678,22 +786,32 @@ function alignVisibleHierarchy() {
       .map((child) => child.querySelector(":scope > me-parent > me-tpc"))
       .filter((topic) => topic && topic.getClientRects().length);
     if (!topics.length) continue;
-    const rects = topics.map((topic) => topic.getBoundingClientRect());
-    const parentRect = parentTopic.getBoundingClientRect();
-    const center = (Math.min(...rects.map((rect) => rect.top)) + Math.max(...rects.map((rect) => rect.bottom))) / 2;
-    const scaleY = wrapper.offsetHeight > 0 ? wrapper.getBoundingClientRect().height / wrapper.offsetHeight : 1;
-    const correction = (center - parentRect.top - parentRect.height / 2) / (scaleY || 1);
+    const scaleY = verticalScaleOf(wrapper) || 1;
+    const correction = verticalCenterCorrection(parentTopic, topics, wrapper);
     if (Math.abs(correction) > 0.1) parent.style.transform = `translateY(${correction}px)`;
 
     // A tall parent centered on an asymmetric child can itself extend outside
     // the flow box. Reserve that overflow in layout before aligning ancestors.
     const box = wrapper.getBoundingClientRect();
     const label = parentTopic.getBoundingClientRect();
-    const top = Math.max(0, (box.top - label.top) / (scaleY || 1));
-    const bottom = Math.max(0, (label.bottom - box.bottom) / (scaleY || 1));
+    const top = Math.max(0, (box.top - label.top) / scaleY);
+    const bottom = Math.max(0, (label.bottom - box.bottom) / scaleY);
     if (top > 0.1) wrapper.style.paddingTop = `${Math.ceil(top)}px`;
     if (bottom > 0.1) wrapper.style.paddingBottom = `${Math.ceil(bottom)}px`;
   }
+
+  // The root topic lives in me-root rather than a me-wrapper, so the loop above
+  // never aligns it. MindElixir centers me-root with flexbox against the whole
+  // branch column, which deep descendants on one side stretch away from the
+  // first-level labels. Center the root on its direct children with the same
+  // rule as every other parent, so single first-level branches stay level.
+  const rootHost = rootTopic?.closest("me-root");
+  if (!rootTopic || !rootHost || !rootHost.getClientRects().length) return;
+  const childTopics = Array.from(document.querySelectorAll("me-main > me-wrapper > me-parent > me-tpc"))
+    .filter((topic) => topic.getClientRects().length);
+  if (!childTopics.length) return;
+  const correction = verticalCenterCorrection(rootTopic, childTopics, rootHost);
+  if (Math.abs(correction) > 0.1) rootTopic.style.transform = `translateY(${correction}px)`;
 }
 
 function redrawVisibleBranches() {
@@ -737,19 +855,8 @@ function redrawVisibleBranches() {
     if (!svg) continue;
     const connections = [];
     collectSubConnections(wrapper, connections);
-    const paths = ensureBranchPaths(svg, connections.length);
     const left = wrapper.parentElement?.classList.contains("lhs") === true;
-    connections.forEach(({ parentTopic, childTopic }, index) => {
-      const path = paths[index];
-      if (!path) return;
-      path.setAttribute("d", branchPathFromRects(
-        svg,
-        parentTopic.getBoundingClientRect(),
-        childTopic.getBoundingClientRect(),
-        left,
-        15
-      ));
-    });
+    drawSubBranchPaths(svg, connections, left);
   }
 
   // While MindElixir is editing a topic it hides the real <me-tpc> and places
@@ -790,18 +897,8 @@ function redrawVisibleBranches() {
           : childTopic === hiddenTopic
       ));
       if (matchIndex < 0) continue;
-      const { parentTopic } = connections[matchIndex];
-      const path = ensureBranchPaths(svg, connections.length)[matchIndex];
       const left = wrapper.parentElement?.classList.contains("lhs") === true;
-      if (path && parentTopic) {
-        path.setAttribute("d", branchPathFromRects(
-          svg,
-          parentTopic.getBoundingClientRect(),
-          input.getBoundingClientRect(),
-          left,
-          15
-        ));
-      }
+      drawSubBranchPaths(svg, connections, left, { index: matchIndex, rect: input.getBoundingClientRect() });
       break;
     }
   }

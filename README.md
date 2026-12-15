@@ -1,6 +1,6 @@
 # Cloud Document Suite
 
-> v2.3.6 explains how to use Cloud Document Suite with Cloud Docs Home.
+> v2.3.11 fixes .mm mind-map root alignment and nearly level sub-branch connectors.
 
 **English** | [简体中文](./README.zh-CN.md)
 
@@ -23,6 +23,11 @@ Tip: This plugin focuses on lightweight editing. Import simple spreadsheets and 
 Import, preview, create, edit, and export documents, real text files, spreadsheets, mind maps, and whiteboards in SiYuan. Supports SiYuan Desktop on Windows/macOS and desktop browsers connected to Linux/Docker kernels. Text, Excel, FreeMind, and whiteboard edits are written back to SiYuan assets and update a document sync revision marker; local browser storage is used only for recovery.
 
 ![Feature preview](preview.png)
+
+## v2.3.11 · Mind-map connector fixes
+
+- The root topic now centers on the outer range of its direct children, matching every other parent; a single first-level branch stays a straight horizontal line.
+- Sub-branches of a parent with multiple children share a short stem and vertical trunk, then leave with a single rounded corner. Nearly level children no longer collapse into a cramped elbow or cross lines beside the parent label.
 
 ## v2.3.3 · Native PDF handling and export experience
 

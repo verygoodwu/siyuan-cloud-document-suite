@@ -604,7 +604,8 @@ test("editor sources keep automatic save and readable borderless layouts", async
   assert.match(mindScript, /await mind\.init\(data\);[\s\S]*mind\.generateMainBranch = generateFeishuMainBranch;[\s\S]*mind\.generateSubBranch = generateFeishuSubBranch;[\s\S]*refreshDecoratedLayout\(mind, true\)/);
   assert.match(mindScript, /function refreshDecoratedLayout\(mind, reveal = false\)[\s\S]*mindRenderRequested = true[\s\S]*if \(mindRenderFrame\) return[\s\S]*requestAnimationFrame\(\(\) => \{[\s\S]*requestAnimationFrame\(\(\) => \{[\s\S]*const selectedNodeId = mind\.currentNode\?\.nodeObj\?\.id[\s\S]*mind\.refresh\(\);[\s\S]*findMindTopic\(mind, selectedNodeId\)[\s\S]*mind\.selectNode\(selectedTopic\)[\s\S]*layout-ready/);
   assert.match(mindScript, /function redrawVisibleBranches\(\)/);
-  assert.match(mindScript, /path\.setAttribute\("d", branchPathFromRects/);
+  assert.match(mindScript, /function subBranchPath\(svg, startRect, endRect, left\)/);
+  assert.match(mindScript, /drawSubBranchPaths\(svg, connections, left\);/);
   assert.match(mindScript, /redrawVisibleBranches\(\);/);
   assert.match(mindScript, /if \(operation\?\.name === "beginEdit"\) \{[\s\S]*pendingKeyboardAdd = undefined;[\s\S]*queueMindInputAlignment\(mind, operation\?\.obj\?\.id\);[\s\S]*return;[\s\S]*\}/);
   assert.match(mindScript, /const editingNodeId = target\.dataset\.cloudTopicId \|\| target\.dataset\.keyboardNodeId/);
