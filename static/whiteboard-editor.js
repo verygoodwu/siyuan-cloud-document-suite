@@ -55,7 +55,6 @@ const storageKey = `siyuan-whiteboard-editor:${asset}`;
 const store = new SiyuanFileStore(asset, storageKey);
 const viewSession = createEditorSession("whiteboard", asset);
 const notice = createOperationNotice();
-const encoder = new TextEncoder();
 
 const shell = document.querySelector("#canvas-shell");
 const board = document.querySelector("#board");
@@ -180,13 +179,9 @@ function setStatus(message, state = "idle") {
   status.title = message;
 }
 
-function recoveryBytes() {
-  return encoder.encode(serializeWhiteboardDocument(whiteboard));
-}
-
 function downloadRecoveryBoard() {
   const recoveryName = assetFileName.replace(/(?:\.board)?\.json$/i, "") + ".recovery.board.json";
-  downloadBytes(recoveryBytes(), recoveryName, "application/json;charset=utf-8");
+  downloadBytes(serializeWhiteboardDocument(whiteboard), recoveryName, "application/json;charset=utf-8");
   notice.show(`已下载恢复副本 ${recoveryName}`);
 }
 
@@ -397,16 +392,31 @@ function pushHistory() {
   historyIndex = history.length - 1;
 }
 
+function showBoardConflict() {
+  store.conflicted = true;
+  window.clearTimeout(saveTimer);
+  window.clearTimeout(viewportSaveTimer);
+  conflictNotice.hidden = false;
+  setStatus("保存冲突，已暂停自动写入，请先选择要保留的版本", "error");
+}
+
 function cacheAndScheduleSave(message = "正在保存…") {
   revision += 1;
-  store.cacheRecovery(whiteboard);
+  try { store.cacheRecovery(whiteboard); }
+  catch {
+    notice.show("无法缓存本机修改，请下载恢复副本", {
+      tone: "error", duration: 0, actions: [{ label: "下载恢复副本", run: downloadRecoveryBoard }]
+    });
+  }
+  if (store.conflicted) return showBoardConflict();
   setStatus(message, "saving");
   window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => void persist(false), 700);
 }
 
 function scheduleViewportSave() {
-  if (!store.canEdit()) return;
+  // While a draft is disputed, panning and zooming only affect the live view.
+  if (!store.canEdit() || store.conflicted) return;
   const viewport = JSON.stringify(whiteboard.viewport);
   if (viewport === lastQueuedViewport) return;
   lastQueuedViewport = viewport;
@@ -415,7 +425,7 @@ function scheduleViewportSave() {
   setStatus("等待保存视图…", "saving");
   window.clearTimeout(viewportSaveTimer);
   viewportSaveTimer = window.setTimeout(() => {
-    if (revision <= savedRevision) return;
+    if (store.conflicted || revision <= savedRevision) return;
     store.cacheRecovery(whiteboard);
     void persist(false);
   }, 1200);
@@ -430,6 +440,7 @@ function commitChange({ history: withHistory = true } = {}) {
 
 async function persist(force, notify = false) {
   if (!store.canEdit() || !whiteboard) return;
+  if (!force && store.conflicted) return showBoardConflict();
   if (!force && revision <= savedRevision) {
     if (notify) notice.show("没有待保存的修改");
     return;
@@ -452,8 +463,7 @@ async function persist(force, notify = false) {
     if (notify) notice.show("已保存到思源附件");
   } catch (error) {
     if (error instanceof SaveConflictError) {
-      conflictNotice.hidden = false;
-      setStatus("保存冲突，已保留本地修改", "error");
+      showBoardConflict();
     } else {
       console.error("[Cloud Document Suite] Cannot save whiteboard", error);
       setStatus(`保存失败：${error.message || error}`, "error");
@@ -1615,8 +1625,16 @@ function bindControls() {
   });
   document.querySelector("#help-button").addEventListener("click", () => document.querySelector("#shortcut-dialog").showModal());
   document.querySelector("#close-help").addEventListener("click", () => document.querySelector("#shortcut-dialog").close());
-  document.querySelector("#reload-remote").addEventListener("click", () => void reloadRemote());
-  document.querySelector("#force-save").addEventListener("click", () => void persist(true));
+  const downloadDraft = document.createElement("button");
+  downloadDraft.textContent = "下载恢复副本";
+  downloadDraft.addEventListener("click", downloadRecoveryBoard);
+  conflictNotice.insertBefore(downloadDraft, document.querySelector("#reload-remote"));
+  document.querySelector("#reload-remote").addEventListener("click", () => {
+    if (!saving && confirm("确定放弃当前本地修改并加载思源中的白板吗？")) void reloadRemote();
+  });
+  document.querySelector("#force-save").addEventListener("click", () => {
+    if (!saving && store.conflicted && confirm("确定用当前白板覆盖思源中的版本吗？")) void persist(true);
+  });
   textEditorInput.addEventListener("blur", () => finishTextEditing());
   textEditorInput.addEventListener("paste", (event) => {
     event.preventDefault();
@@ -1638,17 +1656,24 @@ function bindControls() {
   window.addEventListener("keyup", onKeyUp);
   window.addEventListener("resize", render);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden" && revision > savedRevision && store.canEdit()) void persist(false);
+    if (document.visibilityState === "hidden" && !store.conflicted && revision > savedRevision && store.canEdit()) void persist(false);
   });
   window.addEventListener("pagehide", () => viewSession.write({ tool }));
 }
 
 async function reloadRemote() {
+  if (saving || !store.conflicted) return;
+  saving = true;
+  const requestedRevision = revision;
   try {
+    const snapshot = localStorage.getItem(store.recoveryKey);
     setStatus("正在重新加载…", "saving");
-    whiteboard = parseWhiteboardDocument(await store.loadRemote());
+    const remote = parseWhiteboardDocument(await store.loadRemote());
+    if (revision !== requestedRevision || !store.clearRecovery(snapshot)) return showBoardConflict();
+    whiteboard = remote;
     selectedIds.clear();
-    store.clearRecovery();
+    store.conflicted = false;
+    saveAgain = false;
     conflictNotice.hidden = true;
     revision = 0;
     savedRevision = 0;
@@ -1658,6 +1683,8 @@ async function reloadRemote() {
     setStatus("已加载远端版本", "saved");
   } catch (error) {
     setStatus(`重新加载失败：${error.message || error}`, "error");
+  } finally {
+    saving = false;
   }
 }
 
@@ -1667,7 +1694,8 @@ async function loadInitialDocument() {
   if (!recovery) return { value: remote, state: "remote" };
   try {
     const recovered = normalizeWhiteboardDocument(recovery.payload);
-    if (recovery.legacy || recovery.baseHash === store.baseHash) return { value: recovered, state: "recovery" };
+    if (recovery.baseHash === store.baseHash) return { value: recovered, state: "recovery" };
+    store.conflicted = true;
     return { value: recovered, state: "conflict" };
   } catch {
     return { value: remote, state: "remote" };
@@ -1687,6 +1715,7 @@ async function start() {
     document.title = `${assetFileName} · 白板`;
     resetHistory();
     const updateAccess = (allowed) => {
+      if (allowed && store.conflicted) showBoardConflict();
       if (!allowed) {
         cancelInteraction();
         if (editingNodeId) finishTextEditing();
@@ -1705,8 +1734,7 @@ async function start() {
       textEditorInput.contentEditable = "false";
       showLeaseState(store, notice, setStatus);
     } else if (initial.state === "conflict") {
-      conflictNotice.hidden = false;
-      setStatus("发现未同步的本地修改", "error");
+      showBoardConflict();
     } else if (initial.state === "recovery") {
       setStatus("已恢复本地修改，正在保存…", "saving");
       store.cacheRecovery(whiteboard);

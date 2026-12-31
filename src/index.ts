@@ -591,7 +591,14 @@ class DropImporterPlugin extends Plugin {
       const result = results[index];
       this.showToast(`正在导入 ${index + 1}/${files.length}：${file.name}…`);
       try {
-        const asset = await this.api.uploadAsset(file);
+        // SiYuan can reuse an existing path for identical bytes and filenames.
+        // Inline editors write back to that path, so keep display and storage names separate.
+        const editable = isSpreadsheetFile(file.name) || isFreeMindFile(file.name) || isEditableTextFile(file.name);
+        const upload = editable
+          ? new File([file], buildUniqueUploadName(file.name), { type: file.type, lastModified: file.lastModified })
+          : file;
+        const asset = await this.api.uploadAsset(upload);
+        asset.originalName = file.name;
         try {
           if (isMarkdownFile(file.name)) {
             asset.documentMarkdown = await file.text();

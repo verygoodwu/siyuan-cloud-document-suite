@@ -215,7 +215,7 @@ export class SiyuanFileStore {
     queueMicrotask(() => this.onLeaseChange?.(this.canEdit()));
   }
 
-  constructor(asset, recoveryKey, { rawApi = false, backupStore = defaultBackupStore } = {}) {
+  constructor(asset, recoveryKey, { rawApi = false, backupStore = defaultBackupStore, incrementalRecovery = false } = {}) {
     if (!asset) throw new Error("缺少附件路径");
     const url = new URL(asset, location.origin);
     let pathname;
@@ -238,6 +238,8 @@ export class SiyuanFileStore {
     this.recoveryKey = recoveryKey;
     this.rawApi = Boolean(rawApi);
     this.backupStore = backupStore;
+    this.incrementalRecovery = incrementalRecovery;
+    this.pendingSyncHash = null;
     this.baseHash = null;
     this.conflicted = false;
     this.leaseOwner = randomId();
@@ -303,7 +305,7 @@ export class SiyuanFileStore {
     }
   }
 
-  async fetchRemote() {
+  async fetchRemote({ checkBackup = true } = {}) {
     if (this.rawApi) {
       const response = await fetch("/api/file/getFile", {
         method: "POST",
@@ -317,13 +319,13 @@ export class SiyuanFileStore {
         },
         body: JSON.stringify({ path: this.workspacePath })
       });
-      if (!response.ok) {
-        let missing = response.status === 404;
-        if (response.status === 202) {
-          try { missing = Number((await response.clone().json())?.code) === 404; } catch { /* Non-JSON error. */ }
-        }
-        if (missing) throw new MissingAssetError(undefined, Boolean(await this.backupStore.read(this.asset)));
-        throw new Error(`读取原始附件失败：HTTP ${response.status}`);
+      // SiYuan returns JSON failures with HTTP 202, which fetch considers OK.
+      if (response.status === 202 || !response.ok) {
+        const code = response.status === 202
+          ? Number((await response.json().catch(() => null))?.code)
+          : response.status;
+        if (code === 404) throw new MissingAssetError(undefined, checkBackup && Boolean(await this.backupStore.read(this.asset)));
+        throw new Error(`读取原始附件失败：${response.status === 202 && code ? "思源错误 " + code : "HTTP " + response.status}`);
       }
       return stripKnownTextResponseInjection(new Uint8Array(await response.arrayBuffer()));
     }
@@ -333,7 +335,7 @@ export class SiyuanFileStore {
     });
     if (!response.ok) {
       if (response.status === 404) {
-        throw new MissingAssetError(undefined, Boolean(await this.backupStore.read(this.asset)));
+        throw new MissingAssetError(undefined, checkBackup && Boolean(await this.backupStore.read(this.asset)));
       }
       throw new Error(`读取附件失败：HTTP ${response.status}`);
     }
@@ -534,6 +536,13 @@ export class SiyuanFileStore {
     const bytes = await this.backupStore.read(this.asset);
     if (!bytes) throw new Error("当前浏览器没有可用的附件恢复副本");
     await this.assertEditLease();
+    // The missing-file prompt may have stayed open while another device synced.
+    try {
+      await this.fetchRemote({ checkBackup: false });
+      throw new SaveConflictError("附件已重新出现，未覆盖已有版本。请重新检查后再打开");
+    } catch (error) {
+      if (!(error instanceof MissingAssetError)) throw error;
+    }
     await this.postFile(this.workspacePath, bytes);
     const verified = await this.fetchRemote();
     if (await contentHash(verified) !== await contentHash(bytes)) {
@@ -558,7 +567,10 @@ export class SiyuanFileStore {
   cacheRecovery(payload) {
     localStorage.setItem(this.recoveryKey, JSON.stringify({
       schema: RECOVERY_SCHEMA,
-      baseHash: this.baseHash,
+      // Local edits on a conflicting draft must not adopt the remote version
+      // as their base on the next open.
+      baseHash: this.conflicted ? null : this.baseHash,
+      owner: this.leaseOwner,
       updatedAt: Date.now(),
       payload
     }));
@@ -573,22 +585,38 @@ export class SiyuanFileStore {
     return true;
   }
 
+  async finishSave(hash, unchanged, snapshot) {
+    const mark = !unchanged || this.pendingSyncHash === hash;
+    const syncMarked = mark && await this.tryMarkForSync(hash);
+    this.pendingSyncHash = mark && !syncMarked ? hash : null;
+    this.baseHash = hash;
+    this.conflicted = false;
+    if (!this.clearRecovery(snapshot) && !this.incrementalRecovery) {
+      // A full draft made during our own write now builds on the verified
+      // version. Incremental editors instead remove their committed operations.
+      const newer = this.readRecovery();
+      if (newer?.owner === this.leaseOwner) {
+        try { this.cacheRecovery(newer.payload); }
+        catch (error) { console.warn("[Cloud Document Suite] Cannot update the local draft version", error); }
+      }
+    }
+    return { unchanged, hash, syncMarked };
+  }
+
   async save(bytes, { force = false } = {}) {
-    await this.assertEditLease();
-    const desired = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (!this.canEdit()) throw new EditLeaseError(this.leaseDescription());
+    if (this.conflicted && !force) throw new SaveConflictError();
     // Capture before the first await. A newer edit may replace this recovery
     // entry while the network write is in flight and must not be cleared by it.
     const recoverySnapshot = localStorage.getItem(this.recoveryKey);
+    const desired = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    await this.assertEditLease();
     const desiredHash = await contentHash(desired);
     const current = await this.fetchRemote();
     const currentHash = await contentHash(current);
 
     if (currentHash === desiredHash) {
-      const syncMarked = await this.tryMarkForSync(desiredHash);
-      this.baseHash = desiredHash;
-      this.conflicted = false;
-      this.clearRecovery(recoverySnapshot);
-      return { unchanged: true, hash: desiredHash, syncMarked };
+      return this.finishSave(desiredHash, true, recoverySnapshot);
     }
     if (!force && this.baseHash && currentHash !== this.baseHash) {
       this.conflicted = true;
@@ -614,13 +642,7 @@ export class SiyuanFileStore {
       throw new Error("写入思源后的附件校验失败，本机恢复数据已保留");
     }
 
-    const syncMarked = await this.tryMarkForSync(desiredHash);
-
     void this.backupStore.write(this.asset, verified);
-
-    this.baseHash = desiredHash;
-    this.conflicted = false;
-    this.clearRecovery(recoverySnapshot);
-    return { unchanged: false, hash: desiredHash, syncMarked };
+    return this.finishSave(desiredHash, false, recoverySnapshot);
   }
 }

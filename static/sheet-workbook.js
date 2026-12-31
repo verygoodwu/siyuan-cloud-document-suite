@@ -43,14 +43,21 @@ function safeTitleFromAsset(asset) {
 }
 
 function sheetView(XLSX, name, worksheet, features = {}) {
-  const data = XLSX.utils.sheet_to_json(worksheet, {
-    header: 1,
-    raw: false,
-    defval: ""
-  });
   const range = worksheet["!ref"]
     ? XLSX.utils.decode_range(worksheet["!ref"])
     : { e: { r: 0, c: 0 } };
+  // Grid indexes and edit operations use absolute addresses. SheetJS otherwise
+  // puts the first used cell at [0][0]. Bound the preview, never the workbook.
+  const data = XLSX.utils.sheet_to_json(worksheet, {
+    range: {
+      s: { r: 0, c: 0 },
+      e: { r: Math.min(range.e.r, MAX_RENDER_ROWS - 1), c: Math.min(range.e.c, MAX_RENDER_COLS - 1) }
+    },
+    header: 1,
+    blankrows: true,
+    raw: false,
+    defval: ""
+  });
   return {
     name,
     data,
@@ -367,6 +374,8 @@ export function recalculateWorkbookFormulas(XLSX, model) {
     const worksheet = worksheetFor(model, sheet.name);
     for (const [address, cell] of Object.entries(worksheet)) {
       if (!cell || typeof cell !== "object" || typeof cell.f !== "string") continue;
+      const position = XLSX.utils.decode_cell(address);
+      if (position.r >= MAX_RENDER_ROWS || position.c >= MAX_RENDER_COLS) continue;
       const result = evaluateSimpleFormula(XLSX, worksheet, cell.f, new Set([address]));
       if (!result.supported) continue;
       delete cell.w;
@@ -377,7 +386,6 @@ export function recalculateWorkbookFormulas(XLSX, model) {
         cell.t = "n";
         cell.v = result.value;
       }
-      const position = XLSX.utils.decode_cell(address);
       ensureDataCell(sheet, position.r, position.c, cellDisplayText(XLSX, cell));
     }
   }
@@ -1377,6 +1385,15 @@ export function deleteWorksheet(model, name, shouldRecord = true) {
   model.sheets.splice(model.sheets.findIndex((item) => item.name === name), 1);
   if (model.workbook.Workbook?.Sheets) model.workbook.Workbook.Sheets.splice(index, 1);
   record(model, { type: "deleteSheet", name }, shouldRecord);
+}
+
+// An active cell replaces its previous operation while typing. Only drop the
+// exact prefix serialized by this save, even if the list length didn't change.
+export function acknowledgeSavedOperations(model, submitted) {
+  let count = 0;
+  while (count < submitted.length && model.operations[count] === submitted[count]) count++;
+  model.operations.splice(0, count);
+  return count;
 }
 
 export function makeRecoveryPayload(model) {

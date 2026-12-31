@@ -5,6 +5,7 @@ import {
   MAX_RENDER_COLS,
   MAX_RENDER_ROWS,
   SHEET_RECOVERY_SCHEMA,
+  acknowledgeSavedOperations,
   addSheetChart,
   addWorksheet,
   applyCellFormatting,
@@ -61,7 +62,7 @@ import {
   })();
   const documentTitle = assetFileName.replace(/\.xlsx$/i, "") || "工作簿";
   const storageKey = `siyuan-sheet-editor:${asset}`;
-  const store = new SiyuanFileStore(asset, storageKey);
+  const store = new SiyuanFileStore(asset, storageKey, { incrementalRecovery: true });
   const viewSession = createEditorSession("sheet", asset);
   const notice = createOperationNotice();
   const app = document.querySelector("#app");
@@ -417,7 +418,8 @@ import {
     editSession = null;
     if (session.dirty) {
       if (Number.isInteger(session.operationIndex)) model.operations.splice(session.operationIndex);
-      restoreCellRange(XLSX, model, session.sheet, session.row, session.col, session.before, false);
+      // The cancelled value may already be in an in-flight workbook.
+      restoreCellRange(XLSX, model, session.sheet, session.row, session.col, session.before);
       scheduleSave();
       renderGrid();
       setSelection(session.row, session.col, { focus: true, scroll: true });
@@ -1054,8 +1056,8 @@ import {
     const mergeCovered = new Set();
     for (const merge of worksheet["!merges"] || []) {
       mergeStarts.set(`${merge.s.r}:${merge.s.c}`, merge);
-      for (let row = merge.s.r; row <= merge.e.r; row++) {
-        for (let col = merge.s.c; col <= merge.e.c; col++) {
+      for (let row = merge.s.r; row < rows && row <= merge.e.r; row++) {
+        for (let col = merge.s.c; col < cols && col <= merge.e.c; col++) {
           if (row !== merge.s.r || col !== merge.s.c) mergeCovered.add(`${row}:${col}`);
         }
       }
@@ -1216,7 +1218,7 @@ import {
         });
         td.addEventListener("input", () => {
           const inputValue = td.textContent ?? "";
-          setCellText(XLSX, model, sheet.name, row, col, inputValue, false);
+          setCellText(XLSX, model, sheet.name, row, col, inputValue, !editSession);
           if (editSession) {
             const recoveryOperation = { type: "setCell", sheet: sheet.name, row, col, value: inputValue };
             if (editSession.dirty) model.operations[editSession.operationIndex] = recoveryOperation;
@@ -1420,6 +1422,7 @@ import {
 
   function showSaveConflict() {
     conflictPending = true;
+    store.conflicted = true;
     setStatus("保存冲突：本机修改已保留，自动写入已暂停");
     notice.show("远端已有新版本。请选择保留副本、读取远端或确认覆盖。", {
       tone: "warning", duration: 0, actions: [
@@ -1489,13 +1492,24 @@ import {
     }
     saveInFlight = true;
     lastSaveError = "";
-    const operationCount = model.operations.length;
+    const submitted = model.operations.slice();
     try {
       setStatus(force ? "正在覆盖写入思源…" : "正在写入思源…");
       const bytes = withCanonicalReadView(() => serializeWorkbookModel(XLSX, model));
       const saved = await store.save(bytes, { force });
       if (conflictPending) { conflictPending = false; notice.hide(); }
-      model.operations.splice(0, operationCount);
+      const committed = acknowledgeSavedOperations(model, submitted);
+      if (editSession) editSession.operationIndex = Math.max(0, editSession.operationIndex - committed);
+      if (model.operations.length) {
+        // Newer operations now apply to the saved bytes. Never replay committed
+        // inserts/deletes on recovery or replace a different page's draft.
+        try {
+          const recovery = store.readRecovery();
+          if (!recovery || recovery.owner === store.leaseOwner) store.cacheRecovery(makeRecoveryPayload(model));
+        } catch (error) {
+          console.warn("[Cloud Document Suite] Cannot update spreadsheet recovery", error);
+        }
+      }
       const savedAt = new Date().toLocaleTimeString();
       setStatus(saved.unchanged
         ? `内容已保存 ${savedAt}`
@@ -2419,6 +2433,11 @@ import {
 
   load().then(({ value, state }) => {
     model = value;
+    // A read-only tab may acquire the lease later without reloading its draft.
+    if (state === "conflict") {
+      conflictPending = true;
+      store.conflicted = true;
+    }
     capabilityBlocked = model.capabilities?.safeToEdit === false;
     capabilityWarning = (model.capabilities?.warnings || [])
       .filter((warning) => !warning.startsWith("公式"))

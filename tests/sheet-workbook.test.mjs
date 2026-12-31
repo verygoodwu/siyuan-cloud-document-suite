@@ -3,6 +3,7 @@ import test from "node:test";
 import * as XLSX from "xlsx";
 
 import {
+  acknowledgeSavedOperations,
   analyzeWorkbookCapabilities,
   addWorksheet,
   applyRecoveryPayload,
@@ -30,6 +31,7 @@ import {
   setCellsText,
   setCellText,
   setRowHeight,
+  sheetDimensions,
   validateSerializedWorkbook
 } from "../static/sheet-workbook.js";
 
@@ -60,6 +62,70 @@ function fixtureBytes() {
     cellStyles: true
   }));
 }
+
+function workbookBytes(worksheet) {
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, worksheet, "Offset");
+  return new Uint8Array(XLSX.write(workbook, { type: "array", bookType: "xlsx" }));
+}
+
+test("leading blank rows and columns keep the grid, focus and export at the same address", () => {
+  for (const origin of ["A1", "A3", "C1", "C3", "AX500"]) {
+    const source = workbookBytes({ "!ref": origin, [origin]: { t: "s", v: "source" } });
+    const model = parseWorkbookModel(XLSX, source, "/assets/offset.xlsx");
+    const { r, c } = XLSX.utils.decode_cell(origin);
+    const view = model.sheets[0].data;
+    assert.equal(view[r]?.[c], "source", origin);
+    assert.equal(view[r][c], cellInputText(XLSX, model, "Offset", r, c));
+    if (origin !== "A1") {
+      assert.equal(view[0][0], "");
+      assert.equal(cellInputText(XLSX, model, "Offset", 0, 0), "");
+      setCellText(XLSX, model, "Offset", 0, 0, "added");
+    }
+    const reopened = XLSX.read(serializeWorkbookModel(XLSX, model), { type: "array" }).Sheets.Offset;
+    assert.equal(reopened[origin].v, "source");
+    if (origin !== "A1") assert.equal(reopened.A1.v, "added");
+  }
+});
+
+test("offset merges and formulas stay aligned through a structural edit and recovery", () => {
+  const source = workbookBytes({
+    "!ref": "C3:D4",
+    "!merges": [XLSX.utils.decode_range("C3:D3")],
+    C3: { t: "s", v: "title" },
+    C4: { t: "n", v: 2 },
+    D4: { t: "n", f: "C4*2", v: 4 }
+  });
+  const model = parseWorkbookModel(XLSX, source, "/assets/calc.xlsx");
+  insertRows(XLSX, model, "Offset", 0, 1);
+  setCellText(XLSX, model, "Offset", 4, 2, "8");
+  const recovered = parseWorkbookModel(XLSX, source, "/assets/calc.xlsx");
+  applyRecoveryPayload(XLSX, recovered, makeRecoveryPayload(model));
+  for (const candidate of [model, recovered]) {
+    assert.equal(candidate.sheets[0].data[3][2], "title");
+    assert.equal(candidate.sheets[0].data[4][3], "16");
+    assert.equal(cellInputText(XLSX, candidate, "Offset", 4, 3), "=C5*2");
+    assert.equal(XLSX.utils.encode_range(candidate.workbook.Sheets.Offset["!merges"][0]), "C4:D4");
+  }
+});
+
+test("a read-only preview is bounded while preserving cells outside the grid", () => {
+  const source = workbookBytes({
+    "!ref": "B2:AY501",
+    B2: { t: "s", v: "visible" },
+    AY501: { t: "n", f: "2+3", v: 5 }
+  });
+  const model = parseWorkbookModel(XLSX, source, "/assets/large.xlsx");
+  const view = model.sheets[0];
+  assert.equal(model.capabilities.safeToEdit, false);
+  assert.deepEqual(sheetDimensions(view), { rows: 500, cols: 50, truncatedRows: true, truncatedCols: true });
+  assert.equal(view.data[1][1], "visible");
+  assert.ok(view.data.length <= 500 && view.data.every((row) => row.length <= 50));
+  const reopened = XLSX.read(serializeWorkbookModel(XLSX, model), { type: "array" }).Sheets.Offset;
+  assert.equal(reopened["!ref"], "B2:AY501");
+  assert.equal(reopened.AY501.f, "2+3");
+  assert.equal(reopened.AY501.v, 5);
+});
 
 test("workbook history restores added, renamed and deleted sheets including metadata and recovery", () => {
   const model = parseWorkbookModel(XLSX, fixtureBytes(), "/assets/history.xlsx");
@@ -139,6 +205,28 @@ test("operation recovery reapplies edits without rebuilding the workbook", () =>
   });
   assert.equal(reopened.Sheets.Calc.B1.v, 20);
   assert.equal(reopened.Sheets.Calc.C1.f, "A1+B1");
+});
+
+test("saving an in-flight edit retains replacement text without replaying a committed insertion", () => {
+  const model = parseWorkbookModel(XLSX, fixtureBytes(), "/assets/save.xlsx");
+  insertRows(XLSX, model, "Calc", 0, 1);
+  setCellText(XLSX, model, "Calc", 0, 0, "before");
+  const submitted = model.operations.slice();
+  const bytes = serializeWorkbookModel(XLSX, model);
+
+  // The focused cell coalesces keystrokes into a new operation at the same index.
+  setCellText(XLSX, model, "Calc", 0, 0, "after", false);
+  model.operations[1] = { ...model.operations[1], value: "after" };
+  setCellText(XLSX, model, "Calc", 0, 1, "next");
+  assert.equal(acknowledgeSavedOperations(model, submitted), 1);
+  assert.equal(model.operations.length, 2);
+  const recovered = parseWorkbookModel(XLSX, bytes, "/assets/save.xlsx");
+  applyRecoveryPayload(XLSX, recovered, makeRecoveryPayload(model));
+  assert.equal(recovered.workbook.Sheets.Calc.A1.v, "after");
+  assert.equal(recovered.workbook.Sheets.Calc.B1.v, "next");
+  assert.equal(recovered.workbook.Sheets.Calc.A2.v, 1);
+  assert.equal(acknowledgeSavedOperations(model, model.operations.slice()), 2);
+  assert.deepEqual(model.operations, []);
 });
 
 test("simple formulas calculate, refresh dependencies, and remain editable", () => {

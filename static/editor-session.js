@@ -230,7 +230,8 @@ export function showStoreOpenError(error, store, notice, setStatus, reload = () 
         } catch (restoreError) {
           notice.show(`恢复失败：${restoreError instanceof Error ? restoreError.message : String(restoreError)}`, {
             tone: "error",
-            duration: 0
+            duration: 0,
+            actions: [{ label: "重新检查", run: reload }]
           });
         }
       }
@@ -255,6 +256,7 @@ export function showLeaseState(store, notice, setStatus) {
     duration: 0,
     actions: [{ label: "重新获取编辑权", run: async () => {
       const result = await store.acquireEditLease();
+      if (result.acquired && store.conflicted) return;
       if (result.acquired) {
         notice.show("已恢复编辑；保存时仍会检查远端内容是否发生变化。");
         setStatus?.("已恢复编辑", "idle");

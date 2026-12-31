@@ -1,6 +1,6 @@
 # Cloud Document Suite
 
-> v2.3.11 fixes .mm mind-map root alignment and nearly level sub-branch connectors.
+> v2.3.12 protects drafts during conflicts, fixes spreadsheet coordinates and separates repeated imports of editable attachments.
 
 **English** | [简体中文](./README.zh-CN.md)
 
@@ -23,6 +23,12 @@ Tip: This plugin focuses on lightweight editing. Import simple spreadsheets and 
 Import, preview, create, edit, and export documents, real text files, spreadsheets, mind maps, and whiteboards in SiYuan. Supports SiYuan Desktop on Windows/macOS and desktop browsers connected to Linux/Docker kernels. Text, Excel, FreeMind, and whiteboard edits are written back to SiYuan assets and update a document sync revision marker; local browser storage is used only for recovery.
 
 ![Feature preview](preview.png)
+
+## v2.3.12 · Saving and recovery
+
+- Pending mind map and whiteboard conflicts pause automatic writes, including when you pan, zoom or switch tabs. Download a recovery copy before choosing which version to keep.
+- New edits survive an earlier save. Text read errors leave backups intact, and recovery checks for files that have reappeared.
+- Spreadsheet previews match the actual cell addresses even with leading blank rows or columns. Repeated imports of editable spreadsheets, mind maps and text now use separate attachments with the original display name. Existing shared references stay in place.
 
 ## v2.3.11 · Mind-map connector fixes
 

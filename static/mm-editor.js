@@ -44,6 +44,8 @@ const notice = createOperationNotice();
 let saveTimer;
 let saveInFlight = false;
 let saveAgain = false;
+let mindRevision = 0;
+let savedRevision = 0;
 let nativeAddChild;
 let sourceDocument;
 let pendingViewportAnchor;
@@ -1506,6 +1508,8 @@ try {
   requestAnimationFrame(() => requestAnimationFrame(restoreSavedView));
   if (!(typeof savedView.transform === "string" && savedView.transform.trim() && savedView.transform !== "none")) setTimeout(fitMap, 300);
   scheduleMindPersistence = () => {
+    if (!store.canEdit()) return;
+    mindRevision += 1;
     clearTimeout(saveTimer);
     try {
       store.cacheRecovery(mind.getData());
@@ -1514,6 +1518,7 @@ try {
       console.error(error);
       setStatus("本机恢复缓存失败：数据过大");
     }
+    if (store.conflicted) return showMindConflict();
     saveTimer = setTimeout(() => void persistMind(false), 700);
   };
   for (const historyAction of ["undo", "redo"]) {
@@ -1559,7 +1564,7 @@ try {
       moveDown: "已向下移动节点",
       toggleExpand: "已切换分支显示"
     };
-    if (operationMessages[operation?.name]) {
+    if (!store.conflicted && operationMessages[operation?.name]) {
       notice.show(operationMessages[operation.name], {
         duration: 3200,
         actions: [{ label: "撤销", run: () => mind.undo() }]
@@ -1799,17 +1804,64 @@ try {
   queuePassiveDecorations(mind);
   decorateNodes(mind);
   renderWorkspace(mind);
+  function downloadMindDraft() {
+    downloadBytes(
+      new TextEncoder().encode(serializeMm(mind)),
+      assetFileName.replace(/\.mm$/i, "") + ".recovery.mm",
+      "application/xml;charset=utf-8"
+    );
+  }
+
+  function showMindConflict() {
+    store.conflicted = true;
+    clearTimeout(saveTimer);
+    setStatus("保存冲突：已暂停自动写入，当前显示本机修改");
+    notice.show("请先选择要保留的脑图版本", {
+      tone: "error", duration: 0,
+      actions: [
+        { label: "下载恢复副本", run: () => { downloadMindDraft(); showMindConflict(); } },
+        { label: "重新加载", run: async () => {
+          if (!confirm("确定放弃本机修改并重新加载思源中的脑图吗？")) return showMindConflict();
+          const revision = mindRevision;
+          try {
+            const snapshot = localStorage.getItem(store.recoveryKey);
+            const remote = await store.fetchRemote();
+            if (!store.conflicted || saveInFlight) return;
+            if (revision !== mindRevision) return showMindConflict();
+            parseMm(remote);
+            if (!store.clearRecovery(snapshot)) return showMindConflict();
+            location.reload();
+          } catch (error) {
+            showMindConflict();
+            setStatus(`重新加载失败：${error.message || error}`);
+          }
+        } },
+        { label: "确认覆盖", run: () => {
+          if (confirm("确定用当前脑图覆盖思源中的版本吗？")) void persistMind(true);
+          else showMindConflict();
+        } }
+      ]
+    });
+  }
+
   async function persistMind(force, notify = false) {
+    if (!store.canEdit()) return;
+    if (!force && store.conflicted) return showMindConflict();
     if (saveInFlight) {
       saveAgain = true;
       return;
     }
+    clearTimeout(saveTimer);
+    const targetRevision = mindRevision;
     saveInFlight = true;
     let overwriteConflict = false;
     try {
       setStatus(force ? "正在覆盖写入思源…" : "正在写入思源…");
       const bytes = new TextEncoder().encode(serializeMm(mind));
       const saved = await store.save(bytes, { force });
+      savedRevision = targetRevision;
+      if (force) notice.hide();
+      if (mindRevision !== targetRevision) saveAgain = true;
       const savedAt = new Date().toLocaleTimeString();
       setStatus(saved.unchanged
         ? `内容已保存 ${savedAt}`
@@ -1820,6 +1872,7 @@ try {
       if (error instanceof SaveConflictError) {
         setStatus("保存冲突：思源附件已有新版本，本机修改已保留");
         overwriteConflict = confirm("思源附件已在其他页面或设备发生变化。确定用当前脑图覆盖远端版本吗？");
+        if (!overwriteConflict) showMindConflict();
       } else {
         const message = error instanceof Error ? error.message : String(error);
         setStatus(`保存失败（本机修改已保留）：${message}`);
@@ -1828,14 +1881,7 @@ try {
           duration: 0,
           actions: [
             { label: "重试", run: () => void persistMind(false, true) },
-            {
-              label: "下载恢复副本",
-              run: () => downloadBytes(
-                new TextEncoder().encode(serializeMm(mind)),
-                assetFileName.replace(/\.mm$/i, "") + ".recovery.mm",
-                "application/xml;charset=utf-8"
-              )
-            }
+            { label: "下载恢复副本", run: downloadMindDraft }
           ]
         });
       }
@@ -1855,7 +1901,8 @@ try {
   document.querySelector("#map").addEventListener("pointerup", scheduleViewState, { passive: true });
   window.addEventListener("pagehide", saveViewState);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden" && !saveInFlight && store.canEdit()) void persistMind(false);
+    if (document.visibilityState === "hidden" && mindRevision > savedRevision &&
+      !store.conflicted && !saveInFlight && store.canEdit()) void persistMind(false);
   });
   window.addEventListener("message", (event) => {
     const request = event.data;
@@ -1864,6 +1911,7 @@ try {
   });
   watchEditLease(store, notice, setStatus, (allowed) => {
     if (allowed) mind.enableEdit(); else mind.disableEdit();
+    if (allowed && store.conflicted) showMindConflict();
     nodeTools?.querySelectorAll("button,select,input").forEach((control) => { control.disabled = !allowed; });
   });
   if (!store.canEdit()) {
@@ -1873,7 +1921,7 @@ try {
     setStatus("检测到跨设备保存冲突：当前显示本机恢复内容，尚未覆盖思源");
     if (confirm("检测到本机恢复内容与思源附件冲突。确定用当前脑图覆盖思源中的版本吗？")) {
       void persistMind(true);
-    }
+    } else showMindConflict();
   } else if (initialState === "legacy-kept") {
     setStatus("已读取思源附件；旧版本机缓存仍保留");
   } else if (initialState === "legacy-recovery" || initialState === "recovery") {

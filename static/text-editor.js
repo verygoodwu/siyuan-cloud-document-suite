@@ -258,6 +258,7 @@ async function saveNow(notify = false) {
 }
 
 function changeIndent(outdent) {
+  if (editor.readOnly) return;
   const result = editIndent(editor.value, editor.selectionStart, editor.selectionEnd, indentWidth, outdent);
   if (!result.changed) return;
   editor.setRangeText(result.replacement, result.replaceStart, result.replaceEnd, "preserve");
@@ -291,6 +292,7 @@ function schedulePreview() {
 }
 
 function recordEdit() {
+  if (editor.readOnly) return;
   editRevision += 1;
   dirty = true;
   setStatus("等待自动保存…", "working");
@@ -348,6 +350,7 @@ function findNext(direction = 1) {
 }
 
 function replaceOne() {
+  if (editor.readOnly) return;
   const query = findInput.value;
   if (!query) return;
   if (editor.value.slice(editor.selectionStart, editor.selectionEnd) !== query) findNext(1);
@@ -358,6 +361,7 @@ function replaceOne() {
 }
 
 function replaceAll() {
+  if (editor.readOnly) return;
   const query = findInput.value;
   if (!query) return;
   const count = matches().length;
@@ -377,6 +381,7 @@ function replaceAll() {
     actions: [{
       label: "撤销",
       run: () => {
+        if (editor.readOnly) return;
         editor.value = previous.value;
         editor.setSelectionRange(previous.selectionStart, previous.selectionEnd);
         editor.scrollTop = previous.scrollTop;
@@ -532,11 +537,12 @@ window.addEventListener("pagehide", saveViewState);
 
 async function load({ restoreRecovery = true, reloaded = false } = {}) {
   try {
-    editor.readOnly = false;
-    contentReadOnly = false;
-    saveButton.disabled = false;
+    editor.readOnly = contentReadOnly = true;
+    saveButton.disabled = reloadButton.disabled = true;
+    const discard = reloaded && dirty ? localStorage.getItem(store.recoveryKey) : undefined;
     setStatus(reloaded ? "正在重新加载…" : "正在加载…", "working");
     const bytes = await store.openRemote();
+    editor.readOnly = contentReadOnly = false;
     const tooLarge = bytes.byteLength > MAX_FILE_BYTES;
     hasBom = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
     const source = hasBom ? bytes.subarray(3) : bytes;
@@ -562,14 +568,24 @@ async function load({ restoreRecovery = true, reloaded = false } = {}) {
     editor.value = text.replace(/\r\n?/g, "\n");
     dirty = false;
     const recovery = restoreRecovery ? store.readRecovery() : null;
-    if (!editor.readOnly && recovery?.payload?.text != null && (!recovery.baseHash || recovery.baseHash === store.baseHash)) {
+    if (!editor.readOnly && recovery?.payload?.text != null) {
       editor.value = String(recovery.payload.text);
       newline = recovery.payload.newline === "\r\n" ? "\r\n" : "\n";
       hasBom = Boolean(recovery.payload.hasBom);
       dirty = true;
       editRevision += 1;
-      setStatus("已恢复上次未完成的编辑，正在保存…", "working");
-      scheduleSave();
+      if (recovery.baseHash === store.baseHash) {
+        setStatus("已恢复上次未完成的编辑，正在保存…", "working");
+        scheduleSave();
+      } else {
+        store.conflicted = true;
+        editor.readOnly = contentReadOnly = true;
+        setStatus("本机草稿与附件版本不一致，已暂停写入", "error");
+        notice.show("当前显示本机草稿。可下载副本，或重新加载思源中的版本。", {
+          tone: "warning", duration: 0,
+          actions: [{ label: "下载恢复副本", run: downloadCurrent }, { label: "重新加载", run: reloadRemote }]
+        });
+      }
     } else if (!editor.readOnly) {
       setStatus(reloaded ? "已重新加载原文件" : "已加载 · 自动保存已开启", "saved");
     }
@@ -577,6 +593,11 @@ async function load({ restoreRecovery = true, reloaded = false } = {}) {
     document.querySelector("#encoding").textContent = hasBom ? "UTF-8 BOM" : "UTF-8";
     document.querySelector("#newline").textContent = newline === "\r\n" ? "CRLF" : "LF";
     updateUi();
+    if (reloaded) {
+      if (discard !== undefined) store.clearRecovery(discard);
+      store.conflicted = false;
+      notice.hide();
+    }
     if (!store.canEdit()) showLeaseState(store, notice, setStatus);
     if (previewVisible) renderPreview();
     const view = viewSession.read();
@@ -591,22 +612,24 @@ async function load({ restoreRecovery = true, reloaded = false } = {}) {
       editor.focus();
     });
   } catch (error) {
-    editor.readOnly = true;
-    saveButton.disabled = true;
+    editor.readOnly = contentReadOnly = true;
     if (!showStoreOpenError(error, store, notice, setStatus)) {
       setStatus(`无法打开：${error instanceof Error ? error.message : String(error)}`, "error");
     }
+  } finally {
+    reloadButton.disabled = false;
+    saveButton.disabled = editor.readOnly;
   }
 }
 
 async function reloadRemote() {
+  if (reloadButton.disabled) return;
   if (saving) {
     setStatus("正在保存，请稍后重新加载", "working");
     return;
   }
   if (dirty && !window.confirm("重新加载会丢弃尚未保存的本地修改，是否继续？")) return;
   window.clearTimeout(saveTimer);
-  store.clearRecovery();
   await load({ restoreRecovery: false, reloaded: true });
 }
 

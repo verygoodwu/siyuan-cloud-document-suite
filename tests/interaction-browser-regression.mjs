@@ -572,6 +572,47 @@ try {
   await until("document.querySelector('iframe').contentDocument.documentElement.style.colorScheme === 'dark'");
   checks.push("theme observation pauses on pagehide and reconnects on pageshow");
 
+  // Seed divergent drafts on the test origin. The user must decide which
+  // document to keep, even if a view change or a hidden tab triggers autosave.
+  const seedConflict = (key, payload) => evaluate(`localStorage.setItem(${JSON.stringify(key)}, ${JSON.stringify(JSON.stringify({
+    schema: "siyuan-cloud-document-recovery-v1", baseHash: "old", updatedAt: Date.now(), payload
+  }))})`);
+  const hidePage = () => evaluate("Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange'))");
+  files.set("/data/assets/conflict.board.json", board);
+  await seedConflict("siyuan-whiteboard-editor:/assets/conflict.board.json", { ...JSON.parse(board), title: "local draft" });
+  await navigate("whiteboard-editor", "/assets/conflict.board.json", "document.querySelector('#conflict-notice')?.hidden === false");
+  await evaluate("document.querySelector('#canvas-shell').dispatchEvent(new WheelEvent('wheel',{deltaY:45,bubbles:true,cancelable:true}))");
+  await wait(1400);
+  await hidePage();
+  await wait(250);
+  assert.equal(writes.get("/data/assets/conflict.board.json") || 0, 0);
+  assert.equal(await evaluate("document.querySelector('#conflict-notice').hidden"), false);
+  await evaluate("window.confirm=()=>false");
+  await click("#force-save");
+  await wait(250);
+  assert.equal(writes.get("/data/assets/conflict.board.json") || 0, 0);
+  await evaluate("window.confirm=()=>true");
+  await click("#force-save");
+  await until("document.querySelector('#conflict-notice').hidden");
+  assert.equal(JSON.parse(files.get("/data/assets/conflict.board.json")).title, "local draft");
+  checks.push("whiteboard conflicts survive scrolling, hiding and cancel until explicit overwrite");
+
+  files.set("/data/assets/conflict.mm", files.get("/data/assets/theme.mm"));
+  await seedConflict("siyuan-mm-editor:/assets/conflict.mm", {
+    nodeData: { id: "root", topic: "local draft", root: true, children: [] }, direction: 1
+  });
+  const cancel = await command("Page.addScriptToEvaluateOnNewDocument", { source: "window.confirm=()=>false" });
+  await navigate("mm-editor", "/assets/conflict.mm", "document.querySelector('#status')?.textContent.includes('暂停自动写入')");
+  await command("Page.removeScriptToEvaluateOnNewDocument", { identifier: cancel.identifier });
+  await hidePage();
+  await wait(950);
+  assert.equal(writes.get("/data/assets/conflict.mm") || 0, 0);
+  assert.ok(await evaluate("localStorage.getItem('siyuan-mm-editor:/assets/conflict.mm')"));
+  await evaluate("window.confirm=()=>true; [...document.querySelectorAll('.cloud-editor-notice button')].find(b=>b.textContent==='确认覆盖').click()");
+  await until("document.querySelector('#status').textContent.includes('已写入')");
+  assert.match(files.get("/data/assets/conflict.mm").toString(), /local draft/);
+  checks.push("cancelled mind-map conflicts cannot write on backgrounding; explicit overwrite works");
+
   await navigate("mm-editor", "/assets/theme.mm", "document.body.classList.contains('layout-ready') && document.querySelectorAll('me-tpc').length >= 2");
   const nodeColors = await evaluate("[...document.querySelectorAll('me-tpc')].map(n=>getComputedStyle(n).backgroundColor)");
   await evaluate("document.documentElement.setAttribute('data-theme-mode','dark')");
@@ -581,6 +622,9 @@ try {
   await until("getComputedStyle(document.querySelector('#map .map-container')).backgroundColor === 'rgb(255, 255, 255)'");
   checks.push("mind-map loads and changes canvas theme without altering node colors");
   assert.match(await evaluate("document.querySelector('#help').textContent"), /按住右键拖动：移动画布/);
+  await command("Page.bringToFront");
+  await command("Emulation.setFocusEmulationEnabled", { enabled: false });
+  await until("document.hasFocus() && document.fullscreenEnabled");
   const fullscreenPoint = await evaluate(`(()=>{
     const rect = document.querySelector('#fullscreen').getBoundingClientRect();
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -591,6 +635,7 @@ try {
   await command("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await command("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await until("document.fullscreenElement === null");
+  await command("Emulation.setFocusEmulationEnabled", { enabled: true });
   await wait(120);
   const exitCenter = await evaluate(`(()=>{
     const root = document.querySelector('me-root > me-tpc').getBoundingClientRect();

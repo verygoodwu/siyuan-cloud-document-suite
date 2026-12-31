@@ -140,6 +140,30 @@ test("dropping one file on a folder opens the new document automatically", async
   assert.equal(dialogs.length, 0);
 });
 
+test("duplicate editable imports keep distinct backing files and the original display name", async () => {
+  const { plugin, target, created } = harness();
+  const uploads = [];
+  plugin.api.uploadAsset = async file => {
+    uploads.push([file.name, await file.text()]);
+    return { originalName: file.name, assetPath: "assets/" + file.name };
+  };
+  const preview = asset => asset.assetPath;
+  plugin.previews = { buildFreeMind: preview, buildSpreadsheet: preview, buildText: preview, buildPdf: preview };
+  for (const ext of ["mm", "xlsx", "txt", "json", "pdf"]) {
+    const name = "sample." + ext;
+    const file = new File(["contents"], name);
+    await plugin.importFiles([file, file], target);
+    assert.deepEqual(created.splice(0), [name, name]);
+    const [[a, contents], [b]] = uploads.splice(0);
+    assert.equal(contents, "contents");
+    if (ext === "pdf") assert.deepEqual([a, b], [name, name]);
+    else {
+      assert.notEqual(a, b);
+      assert.ok(a.endsWith("." + ext) && b.endsWith("." + ext));
+    }
+  }
+});
+
 test("batch folder import continues after failure and opens only the selected result", async () => {
   const { plugin, target, dialogs, opened, created, listeners, revealed } = harness();
   await plugin.importFiles(["测试思路.bin", "失败.bin", "排期.bin"].map(name => ({ name })), target);
