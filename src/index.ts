@@ -5,7 +5,7 @@ import TurndownService from "turndown";
 import { gfm } from "turndown-plugin-gfm";
 import JSZip from "jszip";
 import { KernelClient } from "./kernel-client";
-import { buildAttachmentMarkdown, DocumentCreator, type CreatedDocument } from "./document-creator";
+import { buildAttachmentMarkdown, DocumentCreator, PendingDocumentError, type CreatedDocument } from "./document-creator";
 import { PreviewBuilders } from "./preview-builders";
 import { EmbedManager } from "./embed-manager";
 import { Diagnostics } from "./diagnostics";
@@ -261,6 +261,16 @@ class DropImporterPlugin extends Plugin {
     this.scheduleCreateFileMenuPromotion();
   };
 
+  private showPendingDocument(error: unknown): boolean {
+    if (!(error instanceof PendingDocumentError)) return false;
+    document.querySelector("[data-drop-importer-toast]")?.remove();
+    document.dispatchEvent(new CustomEvent("cloud-docs-home:document-created", { detail: error.document }));
+    this.showImportResults(error.document.hpath, [{
+      name: error.document.title, document: error.document, pending: { message: error.message, retry: error.retry }
+    }]);
+    return true;
+  }
+
   private async createMenuDocument(type: "doc" | "notebook", targetId: string, asset: UploadedAsset): Promise<CreatedDocument> {
     const [created] = type === "doc"
       ? await this.documents.createChildDocuments(targetId, [asset])
@@ -299,6 +309,7 @@ class DropImporterPlugin extends Plugin {
       this.showToast("白板已创建");
       await this.recordDebug("whiteboard-created", { type, targetId, asset });
     } catch (error) {
+      if (this.showPendingDocument(error)) return;
       console.error("[Drop Importer] Cannot create whiteboard", error);
       this.showToast("白板创建失败，请查看诊断信息", true);
       await this.recordDebug("whiteboard-create-failed", {
@@ -371,6 +382,7 @@ class DropImporterPlugin extends Plugin {
       this.showToast("脑图已创建");
       await this.recordDebug("mindmap-created", { type, targetId, asset });
     } catch (error) {
+      if (this.showPendingDocument(error)) return;
       console.error("[Drop Importer] Cannot create mind map", error);
       this.showToast("脑图创建失败，请查看诊断信息", true);
       await this.recordDebug("mindmap-create-failed", {
@@ -395,6 +407,7 @@ class DropImporterPlugin extends Plugin {
       this.showToast("文档已创建，可通过思源“导出”菜单导出 Word/PDF");
       await this.recordDebug("word-document-created", { type, targetId, path: hpath });
     } catch (error) {
+      if (this.showPendingDocument(error)) return;
       console.error("[Drop Importer] Cannot create Word document", error);
       this.showToast("Word 文档创建失败，请查看诊断信息", true);
       await this.recordDebug("word-document-create-failed", {
@@ -433,6 +446,7 @@ class DropImporterPlugin extends Plugin {
       this.showToast("Excel 工作簿已创建");
       await this.recordDebug("spreadsheet-created", { type, targetId, asset });
     } catch (error) {
+      if (this.showPendingDocument(error)) return;
       console.error("[Drop Importer] Cannot create spreadsheet", error);
       this.showToast("Excel 工作簿创建失败，请查看诊断信息", true);
       await this.recordDebug("spreadsheet-create-failed", {
@@ -467,6 +481,7 @@ class DropImporterPlugin extends Plugin {
       this.showToast(`${isHtml ? "HTML" : "文本"}文件已创建`);
       await this.recordDebug("text-file-created", { type, targetId, format, asset });
     } catch (error) {
+      if (this.showPendingDocument(error)) return;
       console.error("[Cloud Document Suite] Cannot create text file", error);
       this.showToast(`${isHtml ? "HTML" : "文本"}文件创建失败，请查看诊断信息`, true);
       await this.recordDebug("text-file-create-failed", {
@@ -664,6 +679,11 @@ class DropImporterPlugin extends Plugin {
             : await this.documents.createRootDocuments(dropTarget.id, [asset]);
           result.document = created[0];
         } catch (error) {
+          if (error instanceof PendingDocumentError) {
+            result.document = error.document;
+            result.pending = { message: error.message, retry: error.retry };
+            continue;
+          }
           result.warning = undefined;
           result.error = `附件已上传，文档处理失败：${error instanceof Error ? error.message : String(error)}`;
         }
@@ -722,7 +742,7 @@ class DropImporterPlugin extends Plugin {
 
   private async finishDirectoryImport(target: DropTarget, results: ImportResult[]): Promise<void> {
     const toast = document.querySelector("[data-drop-importer-toast]");
-    if (results.length === 1) {
+    if (results.length === 1 && !results[0].pending) {
       const result = results[0];
       if (!result.document) {
         this.showToast(result.error || "文件导入失败", true);
@@ -748,6 +768,10 @@ class DropImporterPlugin extends Plugin {
       }
     } catch { /* The result remains usable if the destination label cannot be loaded. */ }
     toast?.remove();
+    this.showImportResults(destination, results);
+  }
+
+  private showImportResults(destination: string, results: ImportResult[]): void {
     const dialog = new Dialog({
       title: "导入结果",
       width: "min(520px, calc(100vw - 32px))",
@@ -756,6 +780,25 @@ class DropImporterPlugin extends Plugin {
     });
     this.importDialogs.add(dialog);
     dialog.element.querySelector("[data-import-close]")?.addEventListener("click", () => dialog.destroy());
+    const retries = dialog.element.querySelectorAll<HTMLButtonElement>("[data-import-retry]");
+    retries.forEach(button => {
+      button.addEventListener("click", async () => {
+        const result = results[Number(button.dataset.importRetry)];
+        if (!result?.pending || button.disabled) return;
+        const pending = result.pending;
+        retries.forEach(item => item.disabled = true);
+        button.textContent = "校验中…";
+        try {
+          await pending.retry();
+          delete result.pending;
+        } catch (error) {
+          pending.message = error instanceof Error ? error.message : String(error);
+        }
+        if (!this.importDialogs.has(dialog)) return;
+        dialog.destroy();
+        this.showImportResults(destination, results);
+      });
+    });
     dialog.element.querySelectorAll<HTMLButtonElement>("[data-import-open]").forEach(button => {
       button.addEventListener("click", async () => {
         const entry = results[Number(button.dataset.importOpen)]?.document;

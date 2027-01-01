@@ -51,9 +51,10 @@ function harness(cloudTreeHandlesReveal = true) {
         Dialog: class {
           constructor(options) {
             dialogs.push(options.content);
+            const retryButton = { dataset: { importRetry: "0" }, addEventListener: (name, fn) => listeners.set("retry", fn) };
             this.element = {
               querySelector: selector => selector === "[data-import-close]" ? closeButton : null,
-              querySelectorAll: () => [openButton]
+              querySelectorAll: selector => selector === "[data-import-retry]" ? [retryButton] : [openButton]
             };
             this.destroy = options.destroyCallback;
           }
@@ -198,4 +199,34 @@ test("closing batch results keeps all imported files without changing the open d
   assert.deepEqual(opened, []);
   assert.deepEqual(revealed, []);
   assert.deepEqual(nativeSelections, []);
+});
+
+test("retry partial creation without re-uploading or overwriting a changed reference", async () => {
+  const { plugin, realDocuments, kernel, dialogs, listeners, announced, opened } = harness();
+  let uploads = 0, creates = 0, ready = 0, verifies = 0, linked = "assets/changed.txt";
+  kernel.uploadAsset = async () => { uploads++; return { assetPath: "assets/example.txt" }; };
+  kernel.postJson = async (path, body) => {
+    if (path.endsWith("/getIDsByHPath")) return [];
+    if (path.endsWith("/createDocWithMd")) { creates++; return "original"; }
+    if (path.endsWith("/lsNotebooks")) return { notebooks: [] };
+    assert.equal(body.id, "original");
+    if (path.endsWith("/getBlockAttrs")) return { "custom-cloud-document-asset": linked };
+    assert.ok(path.endsWith("/setBlockAttrs"));
+    if (body.attrs["custom-cloud-document-state"] === "ready") ready++;
+  };
+  kernel.verifyAsset = async () => { if (++verifies === 1) throw Error("offline <1>"); };
+  Object.assign(plugin, { api: kernel, documents: realDocuments, previews: { buildText: () => "example" } });
+  await plugin.importFiles([new File(["abc"], "example.txt")], { id: "book", position: "create-root-documents" });
+  assert.match(dialogs.at(-1), /待校验 1 个/);
+  assert.match(dialogs.at(-1), /offline &lt;1&gt;/);
+  assert.equal(announced[0][0].id, "original");
+  assert.equal(opened.length, 0);
+  await listeners.get("retry")();
+  assert.match(dialogs.at(-1), /文档关联已改变/);
+  assert.equal(ready, 0);
+  linked = "assets/example.txt";
+  await listeners.get("retry")();
+  assert.match(dialogs.at(-1), /成功 1 个 · 失败 0 个/);
+  assert.doesNotMatch(dialogs.at(-1), /重试校验/);
+  assert.deepEqual([uploads, creates, verifies, ready], [1, 1, 2, 1]);
 });

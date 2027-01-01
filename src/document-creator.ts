@@ -15,6 +15,13 @@ export interface CreatedDocument {
   kind?: CloudDocumentKind;
 }
 
+// After the kernel returns an ID, a retry must never upload or create a second copy.
+export class PendingDocumentError extends Error {
+  constructor(readonly document: CreatedDocument, readonly retry: () => Promise<void>, cause: unknown) {
+    super("文档已创建，请重试校验，无需重新导入。" + (cause instanceof Error ? cause.message : String(cause)));
+  }
+}
+
 export function buildAttachmentMarkdown(assets: UploadedAsset[]): string {
   return assets
     .map(({ originalName, assetPath }) => {
@@ -83,10 +90,24 @@ export class DocumentCreator {
       await this.tagDocument(documentId, asset.documentKind);
       return created;
     }
-    await this.tagDocument(documentId, asset.documentKind, asset.assetPath, asset.originalName, "initializing", true);
-    await this.api.verifyAsset(asset.assetPath);
-    // Phase 2: only a document whose backing asset still exists becomes ready.
-    await this.tagDocument(documentId, asset.documentKind, asset.assetPath, asset.originalName, "ready", true);
+    const { documentKind, assetPath, originalName } = asset;
+    const finish = async () => {
+      await this.api.verifyAsset(asset.assetPath);
+      await this.tagDocument(documentId, documentKind, assetPath, originalName, "ready", true);
+    };
+    try {
+      await this.tagDocument(documentId, documentKind, assetPath, originalName, "initializing", true);
+      await finish();
+    } catch (error) {
+      throw new PendingDocumentError(created, async () => {
+        const attrs = await this.api.postJson<Record<string, string>>("/api/attr/getBlockAttrs", { id: documentId });
+        if (!attrs || (attrs[CLOUD_DOCUMENT_ASSET_ATTR] && attrs[CLOUD_DOCUMENT_ASSET_ATTR] !== assetPath)
+            || (attrs[CLOUD_DOCUMENT_KIND_ATTR] && attrs[CLOUD_DOCUMENT_KIND_ATTR] !== documentKind)) {
+          throw new Error("文档关联已改变或无法确认，请打开文档检查");
+        }
+        await finish();
+      }, error);
+    }
     return created;
   }
 

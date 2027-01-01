@@ -1,6 +1,6 @@
 # Cloud Document Suite
 
-> v2.3.12 protects drafts during conflicts, fixes spreadsheet coordinates and separates repeated imports of editable attachments.
+> v2.3.13 If verification or metadata updates fail after creation, retry from the results dialog using the same document and attachment. After closing the dialog, check the existing document before importing again.
 
 **English** | [简体中文](./README.zh-CN.md)
 
